@@ -53,12 +53,18 @@ struct CategoryScan: Sendable {
     }
 }
 
+/// A single DerivedData project folder paired with the companion tool that created it, or `nil` for Xcode itself.
+struct DerivedDataFolder: Sendable {
+    let url: URL
+    let source: String?
+}
+
 /// What every category scan in one run shares.
 struct ScanContext: Sendable {
     /// The reference date items are aged against.
     let now: Date
     /// Classified once, so a folder Xcode is creating mid-scan lands in exactly one category.
-    let derivedDataFolders: (projects: [URL], sharedCaches: [URL], failure: String?)
+    let derivedDataFolders: (projects: [DerivedDataFolder], sharedCaches: [URL], failure: String?)
 }
 
 /// Ordered lifecycle events emitted by `XcodeStorage.delete(_:)`.

@@ -117,4 +117,96 @@ struct XcodeLocationsTests {
         let xcodeBytes = everything.filter(\.isDeletable).reduce(0) { $0 + $1.sizeBytes }
         #expect(StorageInventory(snapshot: snapshot).totalBytes == xcodeBytes)
     }
+
+    @Test("Default additional DerivedData locations include Periphery Pro and Periphery caches")
+    func defaultAdditionalDerivedDataLocationsIncludePeriphery() {
+        let cachesURL = URL(filePath: "/Users/test/Library/Caches", directoryHint: .isDirectory)
+
+        let locations = XcodeLocations.defaultAdditionalDerivedDataLocations(in: cachesURL)
+
+        #expect(locations == [
+            AdditionalDerivedDataLocation(
+                source: "Periphery Pro",
+                url: cachesURL.appendingPathComponent("periphery.pro", isDirectory: true)
+            ),
+            AdditionalDerivedDataLocation(
+                source: "Periphery",
+                url: cachesURL.appendingPathComponent("com.github.peripheryapp", isDirectory: true)
+            ),
+        ])
+    }
+
+    @Test("Scans additional DerivedData locations, tags their source, and ignores unrelated entries")
+    func scansAdditionalDerivedDataLocations() async throws {
+        let fixture = try TempXcodeFixture()
+        defer { fixture.cleanup() }
+        let now = testISO8601Date("2026-11-21T10:00:00Z")
+        let tenDaysAgo = now.addingTimeInterval(-10 * 86400)
+        let activeWorkspace = try fixture.createWorkspace(folderName: "active-repo", projectName: "Klimate.xcodeproj")
+
+        let peripheryProDir = fixture.rootURL.appendingPathComponent("Caches/periphery.pro", isDirectory: true)
+        let orphanedFolder = peripheryProDir.appendingPathComponent("DerivedData-9a9d8bd8-orphan", isDirectory: true)
+        let activeFolder = peripheryProDir.appendingPathComponent("DerivedData-9a9d8bd8-active", isDirectory: true)
+        let noPlistFolder = peripheryProDir.appendingPathComponent("DerivedData-9a9d8bd8-noplist", isDirectory: true)
+        let unrelatedFolder = peripheryProDir.appendingPathComponent("UnrelatedCache", isDirectory: true)
+        for folder in [orphanedFolder, activeFolder, noPlistFolder, unrelatedFolder] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(repeating: 1, count: 128).write(to: folder.appendingPathComponent("build.bin"))
+        }
+        try Data(repeating: 2, count: 32).write(to: peripheryProDir.appendingPathComponent("validation.cache"))
+
+        try PropertyListSerialization.data(
+            fromPropertyList: ["WorkspacePath": "/nonexistent/Klimate.xcodeproj", "LastAccessedDate": tenDaysAgo],
+            format: .xml,
+            options: 0
+        ).write(to: orphanedFolder.appendingPathComponent("info.plist"))
+        try PropertyListSerialization.data(
+            fromPropertyList: ["WorkspacePath": activeWorkspace.path, "LastAccessedDate": tenDaysAgo],
+            format: .xml,
+            options: 0
+        ).write(to: activeFolder.appendingPathComponent("info.plist"))
+
+        let missingPeripheryDir = fixture.rootURL.appendingPathComponent("Caches/com.github.peripheryapp", isDirectory: true)
+        let storage = XcodeStorage(
+            xcodeLocations: XcodeLocations(
+                xcodeRootURL: fixture.xcodeRootURL,
+                additionalDerivedDataLocations: [
+                    AdditionalDerivedDataLocation(source: "Periphery Pro", url: peripheryProDir),
+                    AdditionalDerivedDataLocation(source: "Periphery", url: missingPeripheryDir),
+                    // Duplicate of primary DerivedData root should not be scanned twice.
+                    AdditionalDerivedDataLocation(
+                        source: "Duplicate",
+                        url: fixture.xcodeRootURL.appendingPathComponent("DerivedData", isDirectory: true)
+                    ),
+                ]
+            ),
+            commandRunner: StubCommandRunner(),
+            fileTrasher: RecordingFileTrasher(),
+            now: { now }
+        )
+
+        let snapshot = try await finalScanSnapshot(from: storage)
+
+        #expect(snapshot.failures.isEmpty)
+        let derived = try #require(snapshot.itemsByCategory[.derivedData])
+        #expect(derived.count == 3)
+        #expect(snapshot.itemsByCategory[.archivesAndCaches]?.isEmpty == true)
+
+        let orphanedItem = try #require(derived.first { $0.path?.standardizedFileURL == orphanedFolder.standardizedFileURL })
+        #expect(orphanedItem.name == "Klimate")
+        #expect(orphanedItem.status == .orphaned)
+        #expect(orphanedItem.isReclaimable)
+        #expect(orphanedItem.subtitle.hasPrefix("Periphery Pro • Missing: "))
+        #expect(orphanedItem.metadata.first == MetadataEntry(key: "Source", value: "Periphery Pro"))
+
+        let activeItem = try #require(derived.first { $0.path?.standardizedFileURL == activeFolder.standardizedFileURL })
+        #expect(activeItem.name == "Klimate")
+        #expect(activeItem.status == .active)
+        #expect(activeItem.subtitle.hasPrefix("Periphery Pro • "))
+
+        let noPlistItem = try #require(derived.first { $0.path?.standardizedFileURL == noPlistFolder.standardizedFileURL })
+        #expect(noPlistItem.name == "DerivedData-9a9d8bd8-noplist")
+        #expect(noPlistItem.status == .orphaned)
+        #expect(noPlistItem.subtitle.hasPrefix("Periphery Pro • Missing info.plist"))
+    }
 }
