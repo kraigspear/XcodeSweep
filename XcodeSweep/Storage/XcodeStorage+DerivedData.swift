@@ -44,6 +44,8 @@ extension XcodeStorage {
         var sharedCaches: [URL] = []
         var failures: [String] = []
         var seenRootPaths: Set<String> = [derivedDataURL.standardizedFileURL.path]
+        let overlappingAdditionalSource = xcodeLocations.additionalDerivedDataLocations
+            .first { $0.url.standardizedFileURL.path == derivedDataURL.standardizedFileURL.path }?.source
 
         do {
             let entries = try Self.folderEntries(of: derivedDataURL) ?? []
@@ -58,9 +60,14 @@ extension XcodeStorage {
                 let hasXcodePlist = isCustom
                     ? Self.loadPlist(at: plistURL)?["WorkspacePath"] is String
                     : fileManager.fileExists(atPath: plistURL.path)
-                let isProject = hasXcodePlist || folder.lastPathComponent.wholeMatch(of: /.+-[a-z]{28}/) != nil
+                let isXcodeNamed = Self.isXcodeHashFolderName(folder.lastPathComponent)
+                let isToolNamed = overlappingAdditionalSource != nil && Self.isToolDerivedDataFolderName(folder.lastPathComponent)
+                let isProject = hasXcodePlist || isXcodeNamed || isToolNamed
                 if isProject {
-                    projects.append(DerivedDataFolder(url: folder, source: nil))
+                    let source = (overlappingAdditionalSource != nil && (isToolNamed || !isXcodeNamed))
+                        ? overlappingAdditionalSource
+                        : nil
+                    projects.append(DerivedDataFolder(url: folder, source: source))
                 } else {
                     sharedCaches.append(folder)
                 }
@@ -79,7 +86,9 @@ extension XcodeStorage {
                 for folder in folders {
                     let plistURL = folder.appendingPathComponent("info.plist")
                     let hasXcodePlist = Self.loadPlist(at: plistURL)?["WorkspacePath"] is String
-                    let isToolDerivedData = hasXcodePlist || folder.lastPathComponent.hasPrefix("DerivedData-")
+                    let isToolDerivedData = hasXcodePlist
+                        || Self.isXcodeHashFolderName(folder.lastPathComponent)
+                        || Self.isToolDerivedDataFolderName(folder.lastPathComponent)
                     if isToolDerivedData {
                         projects.append(DerivedDataFolder(url: folder, source: location.source))
                     }
@@ -90,6 +99,14 @@ extension XcodeStorage {
         }
 
         return (projects, sharedCaches, failures.isEmpty ? nil : failures.joined(separator: "\n"))
+    }
+
+    private static func isXcodeHashFolderName(_ folderName: String) -> Bool {
+        folderName.wholeMatch(of: /.+-[a-z]{28}/) != nil
+    }
+
+    private static func isToolDerivedDataFolderName(_ folderName: String) -> Bool {
+        folderName.hasPrefix("DerivedData-")
     }
 
     // MARK: - Private Inspection
