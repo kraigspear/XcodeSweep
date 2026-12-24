@@ -3,10 +3,10 @@ import Foundation
 extension XcodeStorage {
     static let moduleCacheFolderName = "ModuleCache.noindex"
 
-    /// `failure` is why the DerivedData folder couldn't be listed, found when its folders were classified.
-    func scanDerivedData(_ projectFolders: [URL], failure: String?, now: Date) async -> CategoryScan {
-        let items = await Self.scanConcurrently(projectFolders, limiter: folderWalkLimiter) { folderURL in
-            try Self.inspectDerivedDataFolder(at: folderURL, now: now)
+    /// `failure` is why a DerivedData folder couldn't be listed, found when its folders were classified.
+    func scanDerivedData(_ projectFolders: [DerivedDataFolder], failure: String?, now: Date) async -> CategoryScan {
+        let items = await Self.scanConcurrently(projectFolders, limiter: folderWalkLimiter) { folder in
+            try Self.inspectDerivedDataFolder(folder, now: now)
         }
         return CategoryScan(items: Self.namingFoldersOfSharedWorkspaces(items), failure: failure)
     }
@@ -28,50 +28,95 @@ extension XcodeStorage {
 
     /// DerivedData's folders, split into per-project build folders and everything else: caches Xcode
     /// shares across projects, such as `ModuleCache.noindex`, and, in a custom folder, folders that
-    /// may not be Xcode's at all.
+    /// may not be Xcode's at all. Also collects Xcode-format DerivedData folders from companion tools
+    /// (such as Periphery) configured in `xcodeLocations.additionalDerivedDataLocations`.
     ///
     /// A project folder is named `<Project>-<28 lowercase letters>`, or has an `info.plist`; in a
     /// custom folder that plist must be Xcode's, recording a `WorkspacePath`. In the default folder
     /// anything else is a shared cache: Xcode adds new ones without notice, so they aren't listed by name.
     ///
-    /// `failure` says why the folder couldn't be read; a missing folder is simply empty.
-    func derivedDataFolders() -> (projects: [URL], sharedCaches: [URL], failure: String?) {
+    /// `failure` says why any folder couldn't be read; a missing folder is simply empty.
+    func derivedDataFolders() -> (projects: [DerivedDataFolder], sharedCaches: [URL], failure: String?) {
         let derivedDataURL = xcodeLocations.derivedDataURL
         let isCustom = xcodeLocations.hasCustomDerivedData
         let fileManager = FileManager.default
-        let entries: [URL]
+        var projects: [DerivedDataFolder] = []
+        var sharedCaches: [URL] = []
+        var failures: [String] = []
+        var seenRootPaths: Set<String> = [derivedDataURL.standardizedFileURL.path]
+        let overlappingAdditionalSource = xcodeLocations.additionalDerivedDataLocations
+            .first { $0.url.standardizedFileURL.path == derivedDataURL.standardizedFileURL.path }?.source
+
         do {
-            entries = try Self.folderEntries(of: derivedDataURL) ?? []
+            let entries = try Self.folderEntries(of: derivedDataURL) ?? []
+            let folders = entries.filter { url in
+                (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            }
+            // One check per folder, so a plist appearing mid-classification can't put it in both lists or neither.
+            for folder in folders {
+                let plistURL = folder.appendingPathComponent("info.plist")
+                // A custom folder may hold anything, such as a repository with its own Info.plist, so
+                // there only Xcode's own plist, which records the workspace, counts.
+                let hasXcodePlist = isCustom
+                    ? Self.loadPlist(at: plistURL)?["WorkspacePath"] is String
+                    : fileManager.fileExists(atPath: plistURL.path)
+                let isXcodeNamed = Self.isXcodeHashFolderName(folder.lastPathComponent)
+                let isToolNamed = overlappingAdditionalSource != nil && Self.isToolDerivedDataFolderName(folder.lastPathComponent)
+                let isProject = hasXcodePlist || isXcodeNamed || isToolNamed
+                if isProject {
+                    let source = (overlappingAdditionalSource != nil && (isToolNamed || !isXcodeNamed))
+                        ? overlappingAdditionalSource
+                        : nil
+                    projects.append(DerivedDataFolder(url: folder, source: source))
+                } else {
+                    sharedCaches.append(folder)
+                }
+            }
         } catch {
-            return ([], [], error.localizedDescription)
+            failures.append(error.localizedDescription)
         }
 
-        let folders = entries.filter { url in
-            (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-        }
-        // One check per folder, so a plist appearing mid-classification can't put it in both lists or neither.
-        var projects: [URL] = []
-        var sharedCaches: [URL] = []
-        for folder in folders {
-            let plistURL = folder.appendingPathComponent("info.plist")
-            // A custom folder may hold anything, such as a repository with its own Info.plist, so
-            // there only Xcode's own plist, which records the workspace, counts.
-            let hasXcodePlist = isCustom
-                ? Self.loadPlist(at: plistURL)?["WorkspacePath"] is String
-                : fileManager.fileExists(atPath: plistURL.path)
-            let isProject = hasXcodePlist || folder.lastPathComponent.wholeMatch(of: /.+-[a-z]{28}/) != nil
-            if isProject {
-                projects.append(folder)
-            } else {
-                sharedCaches.append(folder)
+        for location in xcodeLocations.additionalDerivedDataLocations {
+            guard seenRootPaths.insert(location.url.standardizedFileURL.path).inserted else { continue }
+            do {
+                let entries = try Self.folderEntries(of: location.url) ?? []
+                let folders = entries.filter { url in
+                    (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                }
+                for folder in folders {
+                    let plistURL = folder.appendingPathComponent("info.plist")
+                    let hasXcodePlist = Self.loadPlist(at: plistURL)?["WorkspacePath"] is String
+                    let isToolDerivedData = hasXcodePlist
+                        || Self.isXcodeHashFolderName(folder.lastPathComponent)
+                        || Self.isToolDerivedDataFolderName(folder.lastPathComponent)
+                    if isToolDerivedData {
+                        projects.append(DerivedDataFolder(url: folder, source: location.source))
+                    }
+                }
+            } catch {
+                failures.append(error.localizedDescription)
             }
         }
-        return (projects, sharedCaches, nil)
+
+        return (projects, sharedCaches, failures.isEmpty ? nil : failures.joined(separator: "\n"))
+    }
+
+    private static func isXcodeHashFolderName(_ folderName: String) -> Bool {
+        folderName.wholeMatch(of: /.+-[a-z]{28}/) != nil
+    }
+
+    private static func isToolDerivedDataFolderName(_ folderName: String) -> Bool {
+        folderName.hasPrefix("DerivedData-")
     }
 
     // MARK: - Private Inspection
 
-    private static func inspectDerivedDataFolder(at folderURL: URL, now: Date) throws(CancellationError) -> StorageItem {
+    private static func inspectDerivedDataFolder(
+        _ folder: DerivedDataFolder,
+        now: Date
+    ) throws(CancellationError) -> StorageItem {
+        let folderURL = folder.url
+        let source = folder.source
         let fileManager = FileManager.default
         let folderName = folderURL.lastPathComponent
         let plist = loadPlist(at: folderURL.appendingPathComponent("info.plist"))
@@ -89,13 +134,16 @@ extension XcodeStorage {
             fileManager: fileManager
         )
 
-        let displayName = projectDisplayName(folderName: folderName, workspacePath: workspacePath)
-        let subtitle = workspaceSubtitle(workspacePath: workspacePath, status: assessment.status, folderName: folderName)
+        let displayName = projectDisplayName(folderName: folderName, workspacePath: workspacePath, source: source)
+        let baseSubtitle = workspaceSubtitle(workspacePath: workspacePath, status: assessment.status, folderName: folderName)
+        let subtitle = source.map { "\($0) • \(baseSubtitle)" } ?? baseSubtitle
 
-        var metadata: [MetadataEntry] = [
-            MetadataEntry(key: "Folder", value: folderName),
-            MetadataEntry(key: "Path", value: folderURL.path),
-        ]
+        var metadata: [MetadataEntry] = []
+        if let source {
+            metadata.append(MetadataEntry(key: "Source", value: source))
+        }
+        metadata.append(MetadataEntry(key: "Folder", value: folderName))
+        metadata.append(MetadataEntry(key: "Path", value: folderURL.path))
         if let workspacePath {
             metadata.append(MetadataEntry(key: "Workspace", value: workspacePath))
             metadata.append(MetadataEntry(key: "Workspace Exists", value: presence.label))
@@ -210,13 +258,20 @@ extension XcodeStorage {
         return false
     }
 
-    private static func projectDisplayName(folderName: String, workspacePath: String?) -> String {
+    private static func projectDisplayName(
+        folderName: String,
+        workspacePath: String?,
+        source: String?
+    ) -> String {
         if let workspacePath {
             let url = URL(fileURLWithPath: workspacePath)
             let projectName = url.deletingPathExtension().lastPathComponent
             if !projectName.isEmpty {
                 return projectName
             }
+        }
+        if source != nil {
+            return folderName
         }
         if let dashIndex = folderName.lastIndex(of: "-") {
             let prefix = String(folderName[..<dashIndex])

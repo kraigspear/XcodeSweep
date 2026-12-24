@@ -6,7 +6,7 @@ A native macOS SwiftUI utility for inspecting and safely cleaning Xcode build an
 
 ## What It Scans
 
-- **DerivedData** (`~/Library/Developer/Xcode/DerivedData`) — project build folders, recognized by an `info.plist` or Xcode's `<Project>-<hash>` name. In a custom DerivedData folder, the `info.plist` must be Xcode's (it records the workspace path), and other folders that aren't Xcode's known shared caches are listed as unrecognized, protected, and not counted. The `info.plist`'s workspace path identifies missing/orphaned workspaces and active Git worktrees, and last use determines whether other projects are unused; a hash-named folder without an `info.plist` is orphaned.
+- **DerivedData** (`~/Library/Developer/Xcode/DerivedData`, plus Periphery caches in `~/Library/Caches/periphery.pro` and `~/Library/Caches/com.github.peripheryapp`) — project build folders, recognized by an `info.plist` or Xcode's `<Project>-<hash>` name (and `DerivedData-*` folders in Periphery caches). In a custom DerivedData folder, the `info.plist` must be Xcode's (it records the workspace path), and other folders that aren't Xcode's known shared caches are listed as unrecognized, protected, and not counted; unrelated entries in Periphery cache folders are ignored. The `info.plist`'s workspace path identifies missing/orphaned workspaces and active Git worktrees, and last use determines whether other projects are unused; a recognized folder without an `info.plist` is orphaned.
 - **Simulator Devices** (`xcrun simctl list devices -j`) — shows allocated data + log size, runtime, boot state, and unavailable simulators.
 - **Simulator Runtimes** (`xcrun simctl runtime list -j`) — lists installed iOS/watchOS/tvOS/visionOS disk images, build numbers, sizes, and last-used timestamps.
 - **Device Support** (`~/Library/Developer/Xcode/* DeviceSupport`) — cached physical device symbols.
@@ -25,7 +25,7 @@ A category whose folder exists but can't be read, or whose `simctl` command fail
 - Simulator devices, registered preview devices, and runtime disk images are removed through **`xcrun simctl`** after explicit confirmation (XcodeSweep tries to shut each simulator down first).
 - Every removal, failure, and item stopped mid-removal is recorded in the unified log: `/usr/bin/log show --last 1d --predicate 'subsystem == "com.kraigspear.XcodeSweep"'`.
 - Quitting during a cleanup asks first: Stop and Quit finishes or stops the item in progress, removes nothing after it, then quits; Keep Running cancels the quit. The window can't be closed while a cleanup runs.
-- App Sandbox is intentionally disabled (`com.apple.security.app-sandbox = false`) so the app can inspect `~/Library/Developer/` and invoke `/usr/bin/xcrun simctl`.
+- App Sandbox is intentionally disabled (`com.apple.security.app-sandbox = false`) so the app can inspect `~/Library/Developer/` and Periphery caches in `~/Library/Caches/`, and invoke `/usr/bin/xcrun simctl`.
 
 ## Requirements
 
